@@ -12,13 +12,45 @@ async function startServer() {
 
   // --- Vite / Static Serving ---
   if (process.env.NODE_ENV !== 'production') {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ...(hmrDisabled ? { ws: false } : {}),
       },
       appType: 'spa',
     });
+
+    if (hmrDisabled) {
+      let cachedNoopViteClient: string | null = null;
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          if (!cachedNoopViteClient) {
+            const transformed = await vite.transformRequest('/@vite/client');
+            if (transformed?.code) {
+              const patched = transformed.code.replace(
+                /const transport = normalizeModuleRunnerTransport\([\s\S]*?\}\)\(\)\);/,
+                'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });'
+              );
+              if (patched !== transformed.code) {
+                cachedNoopViteClient = patched;
+              }
+            }
+          }
+          if (cachedNoopViteClient) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.send(cachedNoopViteClient);
+            return;
+          }
+        } catch {
+          // Fall through to Vite middleware if transform fails
+        }
+        next();
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
