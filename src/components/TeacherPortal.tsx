@@ -50,6 +50,11 @@ import {
   resolveStudentShareBaseUrl,
 } from '../utils/shareUrl';
 import { pickPreferredShareUrl } from '../utils/bitlyClient';
+import {
+  buildCsvExportFilename,
+  buildStudentScoresCsv,
+  triggerCsvDownload,
+} from '../utils/submissionCsvExport';
 import { STANDARD_SUBJECTS } from '../types/exam';
 import { TeacherQuestionModal } from './TeacherQuestionModal';
 import { TeacherExamModal } from './TeacherExamModal';
@@ -92,6 +97,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
   const [typeFilter, setTypeFilter] = useState('Semua');
   const [searchQuery, setSearchQuery] = useState('');
   const [submissionExamFilter, setSubmissionExamFilter] = useState('Semua');
+  const [submissionClassFilter, setSubmissionClassFilter] = useState('Semua');
   const [submissionSearch, setSubmissionSearch] = useState('');
 
   // Modals & notifications
@@ -99,6 +105,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [wordImportOpen, setWordImportOpen] = useState(false);
   const [examModalOpen, setExamModalOpen] = useState(false);
+  const [examModalSourceMode, setExamModalSourceMode] = useState<'bank' | 'word'>('bank');
   const [editingExam, setEditingExam] = useState<ExamPackage | null>(null);
   const [gradingSubmissionId, setGradingSubmissionId] = useState<string | null>(null);
   const [analysisExamId, setAnalysisExamId] = useState<string>('');
@@ -725,49 +732,70 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
     setSettingsStatus('Pengaturan portal berhasil disimpan.');
   };
 
-  const exportCsv = () => {
-    const headers = [
-      'Nama Siswa',
-      'Kelas',
-      'No Absen',
-      'Paket Ujian',
-      'Mata Pelajaran',
-      'Objektif Benar',
-      'Total Objektif',
-      'Nilai Objektif',
-      'Nilai Uraian',
-      'Nilai Akhir',
-      'Status',
-      'Waktu Dikumpulkan',
-    ];
-    const rows = filteredSubmissions.map((s) => [
-      s.studentName,
-      s.studentClass,
-      s.studentAbsen,
-      s.examTitle,
-      s.subject,
-      String(s.objectiveCorrectCount),
-      String(s.objectiveTotalCount),
-      s.objectiveScore !== null ? String(s.objectiveScore) : '-',
-      s.essayScore !== null ? String(s.essayScore) : '-',
-      s.finalScore !== null ? String(s.finalScore) : '-',
-      s.gradingStatus === 'selesai' ? 'Selesai' : 'Menunggu Koreksi Uraian',
-      new Date(s.submittedAt).toLocaleString('id-ID'),
-    ]);
-    const csvContent =
-      '\uFEFF' +
-      [headers, ...rows]
-        .map((row) =>
-          row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(',')
-        )
-        .join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `nilai-asas-sd-${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
+  const availableSubmissionClasses = useMemo(() => {
+    const classSet = new Set<string>();
+    for (const s of submissions) {
+      if (submissionExamFilter !== 'Semua' && s.examId !== submissionExamFilter) {
+        continue;
+      }
+      const cls = s.studentClass?.trim();
+      if (cls) classSet.add(cls);
+    }
+    return ['Semua', ...Array.from(classSet).sort((a, b) => a.localeCompare(b, 'id'))];
+  }, [submissions, submissionExamFilter]);
+
+  const submissionsByExamId = useMemo(() => {
+    const map = new Map<string, StudentSubmission[]>();
+    for (const s of submissions) {
+      const list = map.get(s.examId) || [];
+      list.push(s);
+      map.set(s.examId, list);
+    }
+    return map;
+  }, [submissions]);
+
+  const filteredSubmissions = useMemo(() => {
+    const search = submissionSearch.toLowerCase();
+    return submissions.filter((s) => {
+      if (submissionExamFilter !== 'Semua' && s.examId !== submissionExamFilter) {
+        return false;
+      }
+      if (
+        submissionClassFilter !== 'Semua' &&
+        s.studentClass?.trim() !== submissionClassFilter
+      ) {
+        return false;
+      }
+      if (
+        search &&
+        !s.studentName.toLowerCase().includes(search) &&
+        !s.studentClass.toLowerCase().includes(search)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [submissions, submissionExamFilter, submissionClassFilter, submissionSearch]);
+
+  const exportCsv = (
+    targetSubmissions: StudentSubmission[] = filteredSubmissions,
+    examFilterOverride: string = submissionExamFilter,
+    classFilterOverride: string = submissionClassFilter
+  ) => {
+    if (targetSubmissions.length === 0) return;
+    const csvContent = buildStudentScoresCsv({
+      submissions: targetSubmissions,
+      exams,
+    });
+    const filename = buildCsvExportFilename(
+      examFilterOverride,
+      exams,
+      classFilterOverride
+    );
+    triggerCsvDownload(csvContent, filename);
+    setFeedbackMsg(
+      `Data nilai ${targetSubmissions.length} siswa berhasil diekspor (${filename}).`
+    );
   };
 
   const availableSubjects = useMemo(() => {
@@ -784,23 +812,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
       return true;
     });
   }, [questions, subjectFilter, typeFilter, searchQuery]);
-
-  const filteredSubmissions = useMemo(() => {
-    const search = submissionSearch.toLowerCase();
-    return submissions.filter((s) => {
-      if (submissionExamFilter !== 'Semua' && s.examId !== submissionExamFilter) {
-        return false;
-      }
-      if (
-        search &&
-        !s.studentName.toLowerCase().includes(search) &&
-        !s.studentClass.toLowerCase().includes(search)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [submissions, submissionExamFilter, submissionSearch]);
 
   const pendingEssayCount = useMemo(
     () => submissions.filter((s) => s.gradingStatus === 'menunggu_koreksi_uraian').length,
@@ -1362,17 +1373,32 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                     Bagikan tautan atau QR Code ujian kepada murid. Pada tampilan murid, Portal Guru tidak akan muncul.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingExam(null);
-                    setExamModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-sky-700 hover:bg-sky-800 text-white text-sm font-semibold rounded-lg whitespace-nowrap cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Buat Paket Ujian Baru</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingExam(null);
+                      setExamModalSourceMode('word');
+                      setExamModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 border border-sky-700 bg-white hover:bg-sky-50 text-sky-800 text-sm font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span>Buat Paket dari Word (.docx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingExam(null);
+                      setExamModalSourceMode('bank');
+                      setExamModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-sky-700 hover:bg-sky-800 text-white text-sm font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Buat Paket Ujian Baru</span>
+                  </button>
+                </div>
               </div>
 
               {loadingData && exams.length === 0 ? (
@@ -1438,6 +1464,21 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {(submissionsByExamId.get(exam.id)?.length || 0) > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const examSubs = submissionsByExamId.get(exam.id) || [];
+                                  exportCsv(examSubs, exam.id, 'Semua');
+                                }}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 border border-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg text-xs font-semibold text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span className="tabular-nums">
+                                  Ekspor CSV ({submissionsByExamId.get(exam.id)?.length})
+                                </span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleToggleExamActive(exam)}
@@ -1449,6 +1490,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                               type="button"
                               onClick={() => {
                                 setEditingExam(exam);
+                                setExamModalSourceMode('bank');
                                 setExamModalOpen(true);
                               }}
                               className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
@@ -1883,13 +1925,29 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                   <select
                     aria-label="Filter paket ujian"
                     value={submissionExamFilter}
-                    onChange={(e) => setSubmissionExamFilter(e.target.value)}
+                    onChange={(e) => {
+                      setSubmissionExamFilter(e.target.value);
+                      setSubmissionClassFilter('Semua');
+                    }}
                     className="px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm"
                   >
                     <option value="Semua">Semua Paket Ujian</option>
                     {exams.map((ex) => (
                       <option key={ex.id} value={ex.id}>
                         {ex.title}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Filter kelas siswa"
+                    value={submissionClassFilter}
+                    onChange={(e) => setSubmissionClassFilter(e.target.value)}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm"
+                  >
+                    {availableSubmissionClasses.map((cls) => (
+                      <option key={cls} value={cls}>
+                        {cls === 'Semua' ? 'Semua Kelas' : `Kelas ${cls}`}
                       </option>
                     ))}
                   </select>
@@ -1915,7 +1973,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                       }
                       setActiveTab('analysis');
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-sky-700 bg-white hover:bg-sky-50 text-sky-800 text-sm font-semibold rounded-lg cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-sky-700 bg-white hover:bg-sky-50 text-sky-800 text-sm font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <BarChart3 className="w-4 h-4" />
                     <span>Analisis Butir Soal</span>
@@ -1923,11 +1981,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                   <button
                     type="button"
                     disabled={filteredSubmissions.length === 0}
-                    onClick={exportCsv}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-lg disabled:opacity-40 cursor-pointer"
+                    onClick={() => exportCsv()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold rounded-lg whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Unduh Nilai (CSV)</span>
+                    <span className="tabular-nums">
+                      Ekspor Nilai CSV ({filteredSubmissions.length})
+                    </span>
                   </button>
                 </div>
               </div>
@@ -2198,13 +2258,22 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
       {examModalOpen && (
         <TeacherExamModal
           initialExam={editingExam}
+          initialSourceMode={examModalSourceMode}
+          authToken={authToken}
           allQuestions={questions}
           onClose={() => {
             setExamModalOpen(false);
             setEditingExam(null);
+            setExamModalSourceMode('bank');
           }}
           onSave={(payload, editId) => handleSaveExam(payload, editId, false)}
           onAutoSave={(payload, editId) => handleSaveExam(payload, editId, true)}
+          onWordExamCreated={({ exam, questionCount }) => {
+            void loadWorkspaceData(undefined, true);
+            setFeedbackMsg(
+              `Paket ujian "${exam.title}" (${questionCount} soal dari Word) langsung tersimpan dan siap dibagikan ke murid.`
+            );
+          }}
         />
       )}
 
