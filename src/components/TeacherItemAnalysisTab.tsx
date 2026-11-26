@@ -1,39 +1,64 @@
 import React, { useEffect, useState } from 'react';
 import { BarChart3, Check, Download, Edit3, Minus, X } from 'lucide-react';
-import type { ExamItemAnalysis, ExamPackage, Question } from '../types/exam';
+import type {
+  ExamItemAnalysis,
+  ExamPackage,
+  Question,
+  StudentSubmission,
+} from '../types/exam';
 import { QUESTION_TYPE_LABELS } from '../utils/examScoring';
+import { TeacherEvaluationChartsGrid } from './TeacherAnalyticsCharts';
 
 interface TeacherItemAnalysisTabProps {
   exams: ExamPackage[];
   questions: Question[];
+  submissions: StudentSubmission[];
   authToken: string;
   initialExamId?: string;
   onEditQuestion: (question: Question) => void;
   onOpenSubmission: (submissionId: string) => void;
+  onGoToExams?: () => void;
 }
 
 export const TeacherItemAnalysisTab: React.FC<TeacherItemAnalysisTabProps> = ({
   exams,
   questions,
+  submissions,
   authToken,
   initialExamId,
   onEditQuestion,
   onOpenSubmission,
+  onGoToExams,
 }) => {
+  const firstExamWithSubmissions = React.useMemo(() => {
+    if (submissions.length === 0) return exams[0]?.id || '';
+    const subExamIds = new Set(submissions.map((s) => s.examId));
+    return exams.find((ex) => subExamIds.has(ex.id))?.id || exams[0]?.id || '';
+  }, [exams, submissions]);
+
   const [selectedExamId, setSelectedExamId] = useState<string>(
-    initialExamId || exams[0]?.id || ''
+    initialExamId || firstExamWithSubmissions
   );
+  const manualPickRef = React.useRef(false);
   const [analysis, setAnalysis] = useState<ExamItemAnalysis | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
     if (initialExamId) {
+      manualPickRef.current = false;
       setSelectedExamId(initialExamId);
-    } else if (!selectedExamId && exams.length > 0) {
-      setSelectedExamId(exams[0].id);
+    } else if (!selectedExamId && firstExamWithSubmissions) {
+      setSelectedExamId(firstExamWithSubmissions);
+    } else if (
+      !manualPickRef.current &&
+      submissions.length > 0 &&
+      !submissions.some((s) => s.examId === selectedExamId) &&
+      firstExamWithSubmissions
+    ) {
+      setSelectedExamId(firstExamWithSubmissions);
     }
-  }, [initialExamId, exams, selectedExamId]);
+  }, [initialExamId, firstExamWithSubmissions, selectedExamId, submissions]);
 
   useEffect(() => {
     if (!selectedExamId) {
@@ -69,7 +94,7 @@ export const TeacherItemAnalysisTab: React.FC<TeacherItemAnalysisTabProps> = ({
     return () => {
       active = false;
     };
-  }, [selectedExamId, authToken, questions]);
+  }, [selectedExamId, authToken, questions, submissions]);
 
   const exportAnalysisCsv = () => {
     if (!analysis) return;
@@ -136,7 +161,10 @@ export const TeacherItemAnalysisTab: React.FC<TeacherItemAnalysisTabProps> = ({
             <select
               id="analysis-exam-select"
               value={selectedExamId}
-              onChange={(e) => setSelectedExamId(e.target.value)}
+              onChange={(e) => {
+                manualPickRef.current = true;
+                setSelectedExamId(e.target.value);
+              }}
               className="w-full sm:w-auto sm:min-w-[320px] px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm font-semibold text-slate-900"
             >
               {exams.map((ex) => (
@@ -222,6 +250,14 @@ export const TeacherItemAnalysisTab: React.FC<TeacherItemAnalysisTabProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Recharts Evaluation Charts: Average Scores & Question Difficulty */}
+          <TeacherEvaluationChartsGrid
+            exams={exams}
+            submissions={submissions}
+            analysis={analysis}
+            onGoToExams={onGoToExams}
+          />
 
           {/* Matrix Table: Student Answers per Item (Green = Correct, Red = Wrong) */}
           <section aria-label="Tabel Matriks Analisis Butir Soal" className="bg-white border border-slate-200 rounded-xl overflow-hidden">

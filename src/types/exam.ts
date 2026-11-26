@@ -159,6 +159,7 @@ export interface StudentSubmission {
   finalScore: number | null;
   gradingStatus: 'selesai' | 'menunggu_koreksi_uraian';
   teacherNote?: string;
+  clientSubmissionId?: string;
 }
 
 export interface QuestionReviewItem {
@@ -179,6 +180,7 @@ export interface SubmissionResultSummary {
   submission: StudentSubmission;
   showResults: boolean;
   reviews?: QuestionReviewItem[];
+  deduplicated?: boolean;
 }
 
 export interface ParsedWordQuestion {

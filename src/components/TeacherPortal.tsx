@@ -56,6 +56,7 @@ import { TeacherExamModal } from './TeacherExamModal';
 import { TeacherGradingModal } from './TeacherGradingModal';
 import { TeacherWordImportModal } from './TeacherWordImportModal';
 import { TeacherItemAnalysisTab } from './TeacherItemAnalysisTab';
+import { ExamAverageScoreChart } from './TeacherAnalyticsCharts';
 import { TeacherQrModal } from './TeacherQrModal';
 import { TeacherBitlyModal } from './TeacherBitlyModal';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -906,7 +907,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
     },
     {
       id: 'analysis',
-      label: 'Analisis Butir Soal',
+      label: 'Grafik & Analisis Soal',
       icon: <BarChart3 className="w-4 h-4" />,
     },
     { id: 'settings', label: 'Pengaturan', icon: <Settings className="w-4 h-4" /> },
@@ -1931,6 +1932,22 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                 </div>
               </div>
 
+              {submissions.length > 0 && (
+                <ExamAverageScoreChart
+                  exams={exams}
+                  submissions={submissions}
+                  selectedExamId={
+                    submissionExamFilter !== 'Semua' ? submissionExamFilter : undefined
+                  }
+                  onOpenFullAnalysis={() => {
+                    if (submissionExamFilter !== 'Semua') {
+                      setAnalysisExamId(submissionExamFilter);
+                    }
+                    setActiveTab('analysis');
+                  }}
+                />
+              )}
+
               {filteredSubmissions.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
                   <FileSpreadsheet className="w-9 h-9 text-slate-400 mx-auto" />
@@ -2006,11 +2023,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
             </div>
           )}
 
-          {/* TAB 4: ITEM ANALYSIS MATRIX */}
+          {/* TAB 4: ITEM ANALYSIS & RECHARTS CHARTS */}
           {activeTab === 'analysis' && (
             <TeacherItemAnalysisTab
               exams={exams}
               questions={questions}
+              submissions={submissions}
               authToken={authToken}
               initialExamId={analysisExamId}
               onEditQuestion={(q) => {
@@ -2018,6 +2036,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                 setQuestionModalOpen(true);
               }}
               onOpenSubmission={(subId) => setGradingSubmissionId(subId)}
+              onGoToExams={() => setActiveTab('exams')}
             />
           )}
 

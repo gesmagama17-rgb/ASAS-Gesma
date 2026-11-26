@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -8,8 +8,11 @@ import {
   ChevronRight,
   Clock,
   Flag,
+  HardDrive,
   LayoutGrid,
+  RefreshCw,
   Send,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type {
@@ -18,7 +21,18 @@ import type {
   StudentQuestion,
   SubmissionResultSummary,
 } from '../types/exam';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { QUESTION_TYPE_LABELS } from '../utils/examScoring';
+import {
+  OFFLINE_STORAGE_CHANGED_EVENT,
+  computeRemainingSeconds,
+  countAnsweredQuestions,
+  createClientSubmissionId,
+  offlineExamStore,
+  type ActiveExamSession,
+  type OfflineSubmissionPayload,
+  type QueuedSubmissionRecord,
+} from '../utils/offlineExamStorage';
 import { DiagramRenderer } from './DiagramRenderer';
 
 interface StudentExamPortalProps {
@@ -48,15 +62,28 @@ function isAnswered(val: StudentAnswerValue | undefined): boolean {
   return val.trim().length > 0;
 }
 
+function formatClockTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return 'Baru saja';
+  }
+}
+
 export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   initialExamCode,
   isLockedStudentLink,
   onExitToList,
 }) => {
+  const isOnline = useOnlineStatus();
   const [stage, setStage] = useState<Stage>('loading');
   const [errorMsg, setErrorMsg] = useState('');
-  const [examCode, setExamCode] = useState(initialExamCode || '');
   const [examSummary, setExamSummary] = useState<StudentExamSummary | null>(null);
+  const [isBundleCachedOffline, setIsBundleCachedOffline] = useState(false);
 
   // Student identity form
   const [studentName, setStudentName] = useState('');
@@ -72,20 +99,69 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   const [answers, setAnswers] = useState<Record<string, StudentAnswerValue>>({});
   const [flaggedIds, setFlaggedIds] = useState<string[]>([]);
   const [startedAt, setStartedAt] = useState('');
+  const [clientSubmissionId, setClientSubmissionId] = useState('');
+  const [deadlineAtMs, setDeadlineAtMs] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [fontScale, setFontScale] = useState<FontScale>('md');
   const [showNavDrawer, setShowNavDrawer] = useState(false);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [restoredNotice, setRestoredNotice] = useState(false);
+  const [lastLocalSaveAt, setLastLocalSaveAt] = useState<string | null>(null);
 
-  // Result state
+  // Result & Offline Outbox state
   const [result, setResult] = useState<SubmissionResultSummary | null>(null);
+  const [queuedSubmission, setQueuedSubmission] = useState<QueuedSubmissionRecord | null>(null);
+  const [pendingForExam, setPendingForExam] = useState<QueuedSubmissionRecord[]>([]);
+  const [isSyncingQueued, setIsSyncingQueued] = useState(false);
 
   const answersRef = useRef(answers);
   answersRef.current = answers;
   const flaggedRef = useRef(flaggedIds);
   flaggedRef.current = flaggedIds;
+  const currentIndexRef = useRef(currentIndex);
+  currentIndexRef.current = currentIndex;
+  const questionsRef = useRef(questions);
+  questionsRef.current = questions;
+  const examSummaryRef = useRef(examSummary);
+  examSummaryRef.current = examSummary;
+  const startedAtRef = useRef(startedAt);
+  startedAtRef.current = startedAt;
+  const deadlineAtMsRef = useRef(deadlineAtMs);
+  deadlineAtMsRef.current = deadlineAtMs;
+  const clientSubmissionIdRef = useRef(clientSubmissionId);
+  clientSubmissionIdRef.current = clientSubmissionId;
+  const studentIdentityRef = useRef({ studentName, studentClass, studentAbsen });
+  studentIdentityRef.current = { studentName, studentClass, studentAbsen };
   const autoSubmittedRef = useRef(false);
+
+  const buildCurrentSessionSnapshot = useCallback((): ActiveExamSession | null => {
+    const summary = examSummaryRef.current;
+    const qs = questionsRef.current;
+    if (!summary || qs.length === 0) return null;
+    return {
+      examCode: summary.shareCode,
+      clientSubmissionId: clientSubmissionIdRef.current || createClientSubmissionId(),
+      examSummary: summary,
+      questions: qs,
+      studentName: studentIdentityRef.current.studentName.trim(),
+      studentClass: studentIdentityRef.current.studentClass.trim(),
+      studentAbsen: studentIdentityRef.current.studentAbsen.trim(),
+      answers: answersRef.current,
+      flaggedQuestionIds: flaggedRef.current,
+      currentIndex: currentIndexRef.current,
+      startedAt: startedAtRef.current || new Date().toISOString(),
+      deadlineAtMs: deadlineAtMsRef.current,
+      updatedAt: Date.now(),
+    };
+  }, []);
+
+  const refreshPendingForExam = useCallback(async (code: string) => {
+    if (!code) return;
+    const pending = await offlineExamStore.getPendingSubmissionsForExam(code);
+    setPendingForExam(pending);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -97,6 +173,40 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
       }
       setStage('loading');
       setErrorMsg('');
+      setRestoredNotice(false);
+
+      const pendingList = await offlineExamStore.getPendingSubmissionsForExam(initialExamCode);
+      if (active) setPendingForExam(pendingList);
+
+      // 1. Check if there is an unfinished exam session saved locally in IndexedDB/LocalStorage
+      const savedSession = await offlineExamStore.getActiveExamSession(initialExamCode);
+      if (active && savedSession) {
+        const clampedIndex = Math.max(
+          0,
+          Math.min(savedSession.questions.length - 1, savedSession.currentIndex || 0)
+        );
+        const remaining = computeRemainingSeconds(savedSession.deadlineAtMs);
+        setExamSummary(savedSession.examSummary);
+        setQuestions(savedSession.questions);
+        setStudentName(savedSession.studentName);
+        setStudentClass(savedSession.studentClass);
+        setStudentAbsen(savedSession.studentAbsen || '');
+        setAnswers(savedSession.answers || {});
+        setFlaggedIds(savedSession.flaggedQuestionIds || []);
+        setCurrentIndex(clampedIndex);
+        setStartedAt(savedSession.startedAt);
+        setClientSubmissionId(savedSession.clientSubmissionId);
+        setDeadlineAtMs(savedSession.deadlineAtMs);
+        setSecondsLeft(remaining);
+        setIsBundleCachedOffline(true);
+        setRestoredNotice(true);
+        setLastLocalSaveAt(formatClockTime(savedSession.updatedAt));
+        autoSubmittedRef.current = false;
+        setStage('exam');
+        return;
+      }
+
+      // 2. Load exam metadata from server (or fall back to offline cache)
       try {
         const res = await fetch(`/api/student/exams/${encodeURIComponent(initialExamCode)}`);
         const data = await res.json();
@@ -106,45 +216,185 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
           setErrorMsg(data.error || 'Paket ujian tidak tersedia.');
           return;
         }
-        setExamSummary(data.exam);
-        setExamCode(data.exam.shareCode);
+        const loadedSummary = data.exam as StudentExamSummary;
+        setExamSummary(loadedSummary);
         setStage('login');
+
+        // Prefetch sanitized questions into IndexedDB + LocalStorage for non-token exams
+        if (!loadedSummary.requiresToken) {
+          try {
+            const bundleRes = await fetch(
+              `/api/student/exams/${encodeURIComponent(loadedSummary.shareCode)}/bundle`
+            );
+            if (bundleRes.ok) {
+              const bundleData = (await bundleRes.json()) as {
+                exam: StudentExamSummary;
+                questions: StudentQuestion[];
+              };
+              await offlineExamStore.saveExamBundle(bundleData.exam, bundleData.questions);
+              if (active) setIsBundleCachedOffline(true);
+            }
+          } catch {
+            const existingBundle = await offlineExamStore.getExamBundle(loadedSummary.shareCode);
+            if (active && existingBundle) setIsBundleCachedOffline(true);
+          }
+        } else {
+          const existingBundle = await offlineExamStore.getExamBundle(loadedSummary.shareCode);
+          if (active && existingBundle) setIsBundleCachedOffline(true);
+        }
       } catch {
         if (!active) return;
+        const cachedBundle = await offlineExamStore.getExamBundle(initialExamCode);
+        if (cachedBundle) {
+          setExamSummary(cachedBundle.exam);
+          setIsBundleCachedOffline(true);
+          setStage('login');
+          return;
+        }
+        const cachedSummary = await offlineExamStore.getCachedExamSummary(initialExamCode);
+        if (cachedSummary) {
+          setExamSummary(cachedSummary);
+          setIsBundleCachedOffline(false);
+          setStage('login');
+          return;
+        }
         setStage('error');
-        setErrorMsg('Gagal terhubung ke server ujian. Periksa koneksi internet Anda.');
+        setErrorMsg(
+          'Gagal terhubung ke server ujian dan paket soal belum tersimpan di perangkat. Hubungkan internet terlebih dahulu.'
+        );
       }
     }
-    loadExam();
+    void loadExam();
     return () => {
       active = false;
     };
   }, [initialExamCode]);
+
+  // Keep pending submissions list for this exam synchronized with global outbox changes
+  useEffect(() => {
+    const code = examSummary?.shareCode || initialExamCode || '';
+    if (!code) return;
+    const handleStorageChanged = () => {
+      void refreshPendingForExam(code);
+    };
+    window.addEventListener(OFFLINE_STORAGE_CHANGED_EVENT, handleStorageChanged);
+    return () => {
+      window.removeEventListener(OFFLINE_STORAGE_CHANGED_EVENT, handleStorageChanged);
+    };
+  }, [examSummary?.shareCode, initialExamCode, refreshPendingForExam]);
+
+  // Persist active exam answers/flags/page immediately to IndexedDB + LocalStorage
+  useEffect(() => {
+    if (stage !== 'exam') return;
+    const snapshot = buildCurrentSessionSnapshot();
+    if (!snapshot) return;
+    let active = true;
+    void offlineExamStore.saveActiveExamSession(snapshot).then(() => {
+      if (active) {
+        setLastLocalSaveAt(formatClockTime(Date.now()));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [stage, answers, flaggedIds, currentIndex, buildCurrentSessionSnapshot]);
+
+  // Synchronous backup flush on tab close / backgrounding / reload
+  useEffect(() => {
+    if (stage !== 'exam') return;
+    const flushSync = () => {
+      const snapshot = buildCurrentSessionSnapshot();
+      if (snapshot) {
+        offlineExamStore.saveActiveExamSessionSync(snapshot);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushSync();
+      }
+    };
+    window.addEventListener('pagehide', flushSync);
+    window.addEventListener('beforeunload', flushSync);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushSync);
+      window.removeEventListener('beforeunload', flushSync);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [stage, buildCurrentSessionSnapshot]);
 
   // Scroll to top when stage or current question changes
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [stage, currentIndex]);
 
-  // Countdown timer during active exam
+  // Durable countdown timer backed by deadlineAtMs
   useEffect(() => {
-    if (stage !== 'exam') return;
-    const interval = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          if (!autoSubmittedRef.current) {
-            autoSubmittedRef.current = true;
-            void handleFinalSubmit(true);
-          }
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    if (stage !== 'exam' || deadlineAtMs <= 0) return;
+
+    const tick = () => {
+      const remaining = computeRemainingSeconds(deadlineAtMsRef.current);
+      setSecondsLeft(remaining);
+      if (remaining <= 0 && !autoSubmittedRef.current) {
+        autoSubmittedRef.current = true;
+        void handleFinalSubmit(true);
+      }
+    };
+
+    tick();
+    const interval = window.setInterval(tick, 1000);
     return () => window.clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage]);
+  }, [stage, deadlineAtMs]);
+
+  // Auto-sync queued submission while viewing queued receipt
+  useEffect(() => {
+    if (stage !== 'result' || !queuedSubmission || result || !isOnline) return;
+    let active = true;
+    async function attemptSync() {
+      setIsSyncingQueued(true);
+      try {
+        const summary = await offlineExamStore.syncPendingSubmissions();
+        const match = summary.synced.find(
+          (item) => item.clientSubmissionId === queuedSubmission?.clientSubmissionId
+        );
+        if (active && match) {
+          setQueuedSubmission(null);
+          setResult(match.result);
+        }
+      } finally {
+        if (active) setIsSyncingQueued(false);
+      }
+    }
+    void attemptSync();
+    return () => {
+      active = false;
+    };
+  }, [stage, queuedSubmission, result, isOnline]);
+
+  const handleManualSyncQueued = async () => {
+    setIsSyncingQueued(true);
+    try {
+      const summary = await offlineExamStore.syncPendingSubmissions({
+        includePermanentErrors: true,
+      });
+      if (queuedSubmission) {
+        const match = summary.synced.find(
+          (item) => item.clientSubmissionId === queuedSubmission.clientSubmissionId
+        );
+        if (match) {
+          setQueuedSubmission(null);
+          setResult(match.result);
+          return;
+        }
+      }
+      if (examSummary) {
+        await refreshPendingForExam(examSummary.shareCode);
+      }
+    } finally {
+      setIsSyncingQueued(false);
+    }
+  };
 
   const handleLoginNext = (e: React.FormEvent) => {
     e.preventDefault();
@@ -162,6 +412,47 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
       return;
     }
     setStage('confirm');
+  };
+
+  const startExamLocallyFromBundle = async (
+    bundleExam: StudentExamSummary,
+    bundleQuestions: StudentQuestion[]
+  ) => {
+    const newClientSubId = createClientSubmissionId();
+    const nowIso = new Date().toISOString();
+    const newDeadlineMs = Date.now() + bundleExam.durationMinutes * 60 * 1000;
+
+    const session: ActiveExamSession = {
+      examCode: bundleExam.shareCode,
+      clientSubmissionId: newClientSubId,
+      examSummary: bundleExam,
+      questions: bundleQuestions,
+      studentName: studentName.trim(),
+      studentClass: studentClass.trim(),
+      studentAbsen: studentAbsen.trim(),
+      answers: {},
+      flaggedQuestionIds: [],
+      currentIndex: 0,
+      startedAt: nowIso,
+      deadlineAtMs: newDeadlineMs,
+      updatedAt: Date.now(),
+    };
+
+    await offlineExamStore.saveActiveExamSession(session);
+    setExamSummary(bundleExam);
+    setQuestions(bundleQuestions);
+    setAnswers({});
+    setFlaggedIds([]);
+    setCurrentIndex(0);
+    setStartedAt(nowIso);
+    setClientSubmissionId(newClientSubId);
+    setDeadlineAtMs(newDeadlineMs);
+    setSecondsLeft(bundleExam.durationMinutes * 60);
+    setRestoredNotice(false);
+    setSubmitError('');
+    setLastLocalSaveAt(formatClockTime(Date.now()));
+    autoSubmittedRef.current = false;
+    setStage('exam');
   };
 
   const handleStartExam = async () => {
@@ -188,17 +479,58 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
         setStage('login');
         return;
       }
-      setExamSummary(data.exam);
-      setQuestions(data.questions);
+
+      const startedSummary = data.exam as StudentExamSummary;
+      const startedQuestions = data.questions as StudentQuestion[];
+      if (!startedSummary.requiresToken) {
+        await offlineExamStore.saveExamBundle(startedSummary, startedQuestions);
+        setIsBundleCachedOffline(true);
+      }
+
+      const newClientSubId = createClientSubmissionId();
+      const newDeadlineMs = Date.now() + startedSummary.durationMinutes * 60 * 1000;
+      const session: ActiveExamSession = {
+        examCode: startedSummary.shareCode,
+        clientSubmissionId: newClientSubId,
+        examSummary: startedSummary,
+        questions: startedQuestions,
+        studentName: studentName.trim(),
+        studentClass: studentClass.trim(),
+        studentAbsen: studentAbsen.trim(),
+        answers: {},
+        flaggedQuestionIds: [],
+        currentIndex: 0,
+        startedAt: data.startedAt,
+        deadlineAtMs: newDeadlineMs,
+        updatedAt: Date.now(),
+      };
+
+      await offlineExamStore.saveActiveExamSession(session);
+      setExamSummary(startedSummary);
+      setQuestions(startedQuestions);
       setAnswers({});
       setFlaggedIds([]);
       setCurrentIndex(0);
       setStartedAt(data.startedAt);
-      setSecondsLeft(data.exam.durationMinutes * 60);
+      setClientSubmissionId(newClientSubId);
+      setDeadlineAtMs(newDeadlineMs);
+      setSecondsLeft(startedSummary.durationMinutes * 60);
+      setRestoredNotice(false);
+      setSubmitError('');
+      setLastLocalSaveAt(formatClockTime(Date.now()));
       autoSubmittedRef.current = false;
       setStage('exam');
     } catch {
-      setFormError('Terjadi gangguan jaringan saat memulai ujian.');
+      if (!examSummary.requiresToken) {
+        const cachedBundle = await offlineExamStore.getExamBundle(examSummary.shareCode);
+        if (cachedBundle && cachedBundle.questions.length > 0) {
+          await startExamLocallyFromBundle(cachedBundle.exam, cachedBundle.questions);
+          return;
+        }
+      }
+      setFormError(
+        'Terjadi gangguan jaringan saat memulai ujian. Pastikan internet terhubung jika soal belum tersimpan di perangkat.'
+      );
       setStage('login');
     } finally {
       setIsStarting(false);
@@ -208,36 +540,68 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   const handleFinalSubmit = async (isTimeout = false) => {
     if (!examSummary || isSubmitting) return;
     setIsSubmitting(true);
-    setShowSubmitConfirm(false);
+    setSubmitError('');
     const totalSeconds = examSummary.durationMinutes * 60;
     const usedSeconds = isTimeout ? totalSeconds : Math.max(0, totalSeconds - secondsLeft);
+
+    const subId = clientSubmissionIdRef.current || createClientSubmissionId();
+    const payload: OfflineSubmissionPayload = {
+      clientSubmissionId: subId,
+      examCode: examSummary.shareCode,
+      studentName: studentName.trim(),
+      studentClass: studentClass.trim(),
+      studentAbsen: studentAbsen.trim(),
+      answers: answersRef.current,
+      flaggedQuestionIds: flaggedRef.current,
+      questionOrderIds: questions.map((q) => q.id),
+      startedAt,
+      durationUsedSeconds: usedSeconds,
+    };
+
+    const queueLocally = async (reason: string) => {
+      const queued = await offlineExamStore.queueSubmission({
+        payload,
+        examTitle: examSummary.title,
+        subject: examSummary.subject,
+        answeredCount: countAnsweredQuestions(questions, answersRef.current),
+        totalQuestions: questions.length,
+        lastError: reason,
+      });
+      await offlineExamStore.clearActiveExamSession(examSummary.shareCode);
+      setShowSubmitConfirm(false);
+      setQueuedSubmission(queued);
+      setResult(null);
+      setStage('result');
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await queueLocally('Koneksi internet terputus saat pengumpulan.');
+      setIsSubmitting(false);
+      return;
+    }
 
     try {
       const res = await fetch('/api/student/submissions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          examCode: examSummary.shareCode,
-          studentName: studentName.trim(),
-          studentClass: studentClass.trim(),
-          studentAbsen: studentAbsen.trim(),
-          answers: answersRef.current,
-          flaggedQuestionIds: flaggedRef.current,
-          questionOrderIds: questions.map((q) => q.id),
-          startedAt,
-          durationUsedSeconds: usedSeconds,
-        }),
+        body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setErrorMsg(data.error || 'Gagal menyimpan jawaban.');
-        setIsSubmitting(false);
+        if (res.status >= 500 || res.status === 408 || res.status === 429) {
+          await queueLocally(data.error || `Server sibuk (${res.status}).`);
+          return;
+        }
+        setSubmitError(data.error || 'Gagal menyimpan jawaban ke server.');
         return;
       }
-      setResult(data);
+      await offlineExamStore.clearActiveExamSession(examSummary.shareCode);
+      setShowSubmitConfirm(false);
+      setQueuedSubmission(null);
+      setResult(data as SubmissionResultSummary);
       setStage('result');
     } catch {
-      setErrorMsg('Gagal mengirim jawaban. Periksa koneksi lalu coba lagi.');
+      await queueLocally('Koneksi internet terputus saat mengirim jawaban.');
     } finally {
       setIsSubmitting(false);
     }
@@ -372,6 +736,31 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                 Waktu: <strong className="text-slate-900">{examSummary.durationMinutes} Menit</strong>
               </span>
             </div>
+
+            {isBundleCachedOffline && (
+              <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                <span>Paket soal tersimpan di perangkat — tetap aman dikerjakan saat koneksi terputus.</span>
+              </p>
+            )}
+
+            {pendingForExam.length > 0 && (
+              <div className="mt-4 p-3.5 rounded-lg bg-sky-50 border border-sky-200 text-xs text-sky-900 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Ada <strong>{pendingForExam.length} jawaban ujian</strong> di perangkat ini yang menunggu koneksi untuk dikirim ke server.
+                </span>
+                {isOnline && (
+                  <button
+                    type="button"
+                    disabled={isSyncingQueued}
+                    onClick={() => void handleManualSyncQueued()}
+                    className="px-3 py-1.5 bg-sky-700 hover:bg-sky-800 text-white font-semibold rounded-md disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                  >
+                    {isSyncingQueued ? 'Mengirim...' : 'Kirim Sekarang'}
+                  </button>
+                )}
+              </div>
+            )}
 
             {formError && (
               <div
@@ -518,6 +907,9 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                 {examSummary.instructions.map((item, idx) => (
                   <li key={idx}>{item}</li>
                 ))}
+                <li>
+                  Jawaban tersimpan otomatis di perangkat sehingga ujian tetap dapat dilanjutkan apabila koneksi internet terputus sementara.
+                </li>
               </ul>
             </div>
 
@@ -559,8 +951,31 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
               <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
                 {examSummary.title}
               </div>
-              <div className="text-xs text-slate-500 truncate">
-                {studentName} · {studentClass}
+              <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 truncate">
+                <span>
+                  {studentName} · {studentClass}
+                </span>
+                {lastLocalSaveAt && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-medium ${
+                        isOnline ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {isOnline ? (
+                        <HardDrive className="w-3 h-3 shrink-0" />
+                      ) : (
+                        <WifiOff className="w-3 h-3 shrink-0" />
+                      )}
+                      <span>
+                        {isOnline
+                          ? `Tersimpan lokal (${lastLocalSaveAt})`
+                          : `Offline · Tersimpan lokal (${lastLocalSaveAt})`}
+                      </span>
+                    </span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -613,6 +1028,34 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
             </div>
           </div>
         </header>
+
+        {(restoredNotice || submitError) && (
+          <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4 space-y-2">
+            {restoredNotice && (
+              <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg text-xs text-sky-900 flex items-center justify-between gap-3">
+                <span>
+                  Progres ujian atas nama <strong>{studentName}</strong> berhasil dipulihkan dari penyimpanan perangkat.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRestoredNotice(false)}
+                  className="text-sky-700 hover:text-sky-900 font-semibold shrink-0 cursor-pointer"
+                >
+                  Tutup
+                </button>
+              </div>
+            )}
+            {submitError && (
+              <div
+                role="alert"
+                className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{submitError}</span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Main CBT Body */}
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-[1fr_290px] gap-6 items-start">
@@ -1039,6 +1482,21 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                 </p>
               )}
 
+              {!isOnline && (
+                <p className="mt-3 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                  Koneksi internet sedang terputus. Jawaban kamu akan disimpan aman di perangkat dan dikirim otomatis begitu internet terhubung kembali.
+                </p>
+              )}
+
+              {submitError && (
+                <p
+                  role="alert"
+                  className="mt-3 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700"
+                >
+                  {submitError}
+                </p>
+              )}
+
               <div className="mt-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
@@ -1063,7 +1521,96 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
     );
   }
 
-  // --- STEP 4: SUBMISSION RECEIPT & OPTIONAL REVIEW ---
+  // --- STEP 4A: OFFLINE QUEUED RECEIPT (AUTO-SYNCS ON RECONNECT) ---
+  if (stage === 'result' && queuedSubmission && !result) {
+    return (
+      <div className="min-h-screen bg-slate-50 py-8 px-4 sm:px-6">
+        <div className="max-w-2xl mx-auto">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
+            <div className="flex items-start gap-3">
+              <HardDrive className="w-8 h-8 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="text-xs font-semibold text-amber-700">
+                  Tersimpan Aman di Perangkat · {queuedSubmission.examCode}
+                </div>
+                <h1 className="mt-1 text-2xl font-bold text-slate-900">
+                  Jawaban Menunggu Koneksi Internet
+                </h1>
+                <p className="mt-1.5 text-sm text-slate-600">
+                  Terima kasih, <strong>{queuedSubmission.payload.studentName}</strong> (
+                  {queuedSubmission.payload.studentClass}). Seluruh jawaban kamu sudah disimpan aman di penyimpanan lokal perangkat dan akan dikirim otomatis saat internet kembali tersambung.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-6 grid grid-cols-2 sm:grid-cols-3 gap-4 p-4 bg-slate-50 border border-slate-200 rounded-lg text-sm tabular-nums">
+              <div>
+                <div className="text-xs text-slate-500">Mata Pelajaran</div>
+                <div className="font-semibold text-slate-900">{queuedSubmission.subject}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500">Soal Dijawab</div>
+                <div className="font-semibold text-slate-900">
+                  {queuedSubmission.answeredCount} / {queuedSubmission.totalQuestions}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500">Status Koneksi</div>
+                <div
+                  className={`font-semibold ${
+                    isOnline ? 'text-sky-700' : 'text-amber-700'
+                  }`}
+                >
+                  {isOnline ? 'Tersambung · Siap Kirim' : 'Sedang Offline'}
+                </div>
+              </div>
+            </div>
+
+            {queuedSubmission.lastError && (
+              <p className="mt-4 text-xs text-slate-600">
+                Catatan terakhir: {queuedSubmission.lastError}
+              </p>
+            )}
+
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={isSyncingQueued || !isOnline}
+                onClick={() => void handleManualSyncQueued()}
+                className="inline-flex items-center gap-2 px-4 py-2.5 bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${isSyncingQueued ? 'animate-spin' : ''}`} />
+                <span>{isSyncingQueued ? 'Mengirim ke Server...' : 'Coba Kirim Sekarang'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setQueuedSubmission(null);
+                  setAnswers({});
+                  setFlaggedIds([]);
+                  setStage('login');
+                }}
+                className="px-4 py-2.5 border border-slate-300 text-slate-700 text-sm font-semibold rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                Kembali ke Halaman Awal Ujian
+              </button>
+              {!isLockedStudentLink && onExitToList && (
+                <button
+                  type="button"
+                  onClick={onExitToList}
+                  className="px-4 py-2.5 border border-slate-300 text-slate-700 text-sm font-semibold rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+                >
+                  Pilih Paket Ujian Lain
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // --- STEP 4B: SUBMISSION RECEIPT & OPTIONAL REVIEW ---
   if (stage === 'result' && result) {
     const { submission, showResults, reviews } = result;
     return (

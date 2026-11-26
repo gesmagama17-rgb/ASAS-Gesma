@@ -1927,6 +1927,33 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
     res.json({ exam: summary });
   });
 
+  app.get('/api/student/exams/:code/bundle', (req, res) => {
+    const code = req.params.code.trim().toUpperCase();
+    const exam = db.exams.find(
+      (e) => e.shareCode.toUpperCase() === code || e.id.toUpperCase() === code
+    );
+    if (!exam || !exam.isActive) {
+      res.status(404).json({ error: 'Paket ujian tidak ditemukan atau sudah dinonaktifkan guru.' });
+      return;
+    }
+
+    if (exam.token && exam.token.trim().length > 0) {
+      res.status(403).json({
+        error: 'Paket ujian ini menggunakan token dan hanya dapat dimuat saat memulai ujian.',
+      });
+      return;
+    }
+
+    const questions = resolveExamQuestions(exam);
+    const summary = buildStudentExamSummary(exam, questions);
+    const sanitized = sanitizeQuestionsForStudent(questions, false);
+
+    res.json({
+      exam: summary,
+      questions: sanitized,
+    });
+  });
+
   app.post('/api/student/exams/:code/start', (req, res) => {
     const code = req.params.code.trim().toUpperCase();
     const { studentName, studentClass, studentAbsen, token } = req.body as {
@@ -1978,6 +2005,7 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
 
   app.post('/api/student/submissions', async (req, res) => {
     const body = req.body as {
+      clientSubmissionId?: string;
       examCode?: string;
       studentName?: string;
       studentClass?: string;
@@ -2014,6 +2042,29 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
       }
     }
 
+    const cleanClientSubId =
+      typeof body.clientSubmissionId === 'string' && body.clientSubmissionId.trim().length > 0
+        ? body.clientSubmissionId.trim().slice(0, 96)
+        : undefined;
+
+    if (cleanClientSubId) {
+      const existingSubmission = db.submissions.find(
+        (s) => s.clientSubmissionId === cleanClientSubId
+      );
+      if (existingSubmission) {
+        const reviews = exam.showResultsToStudent
+          ? buildReviewItems(questions, existingSubmission, true)
+          : undefined;
+        res.status(200).json({
+          submission: existingSubmission,
+          showResults: exam.showResultsToStudent,
+          reviews,
+          deduplicated: true,
+        });
+        return;
+      }
+    }
+
     const answers = body.answers || {};
     const scored = computeSubmissionScores({
       questions,
@@ -2043,6 +2094,7 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
       essayScore: scored.essayScore,
       finalScore: scored.finalScore,
       gradingStatus: scored.gradingStatus,
+      ...(cleanClientSubId ? { clientSubmissionId: cleanClientSubId } : {}),
     };
 
     db.submissions.unshift(submission);

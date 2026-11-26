@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, BookOpen, Clock, FileText } from 'lucide-react';
+import { ArrowRight, BookOpen, Clock, FileText, HardDrive } from 'lucide-react';
 import type { StudentExamSummary } from '../types/exam';
 import { QUESTION_TYPE_LABELS } from '../utils/examScoring';
+import { offlineExamStore } from '../utils/offlineExamStorage';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LandingViewProps {
@@ -17,6 +18,8 @@ export const LandingView: React.FC<LandingViewProps> = ({
 }) => {
   const [exams, setExams] = useState<StudentExamSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isUsingOfflineCache, setIsUsingOfflineCache] = useState(false);
+  const [cachedCodes, setCachedCodes] = useState<Set<string>>(new Set());
   const [codeInput, setCodeInput] = useState('');
   const [codeError, setCodeError] = useState('');
   const [subjectFilter, setSubjectFilter] = useState('Semua');
@@ -25,14 +28,46 @@ export const LandingView: React.FC<LandingViewProps> = ({
     let active = true;
     async function loadExams() {
       setLoading(true);
+      let loadedList: StudentExamSummary[] = [];
       try {
         const res = await fetch('/api/student/exams');
         const data = await res.json();
         if (active && res.ok) {
-          setExams(data.exams || []);
+          loadedList = data.exams || [];
+          setExams(loadedList);
+          setIsUsingOfflineCache(false);
+          void offlineExamStore.saveExamCatalog(loadedList);
+        } else if (active) {
+          const cached = await offlineExamStore.getExamCatalog();
+          if (cached?.exams.length) {
+            loadedList = cached.exams;
+            setExams(loadedList);
+            setIsUsingOfflineCache(true);
+          }
+        }
+      } catch {
+        if (active) {
+          const cached = await offlineExamStore.getExamCatalog();
+          if (cached?.exams.length) {
+            loadedList = cached.exams;
+            setExams(loadedList);
+            setIsUsingOfflineCache(true);
+          }
         }
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          if (loadedList.length > 0) {
+            const available = new Set<string>();
+            await Promise.all(
+              loadedList.map(async (exam) => {
+                const bundle = await offlineExamStore.getExamBundle(exam.shareCode);
+                if (bundle) available.add(exam.shareCode);
+              })
+            );
+            if (active) setCachedCodes(available);
+          }
+        }
       }
     }
     loadExams();
@@ -192,6 +227,12 @@ export const LandingView: React.FC<LandingViewProps> = ({
               <p className="text-sm text-slate-600 mt-0.5">
                 Pilih mata pelajaran di bawah ini untuk mulai berlatih tampilan ujian TKA.
               </p>
+              {isUsingOfflineCache && (
+                <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-amber-800">
+                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                  <span>Menampilkan daftar paket yang tersimpan di perangkat (Mode Offline).</span>
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-200/70 rounded-lg w-fit max-w-full">
@@ -236,6 +277,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   .filter(([, count]) => count > 0)
                   .map(([t, count]) => `${count} ${QUESTION_TYPE_LABELS[t]}`)
                   .join(' · ');
+                const isCachedLocally = cachedCodes.has(exam.shareCode);
 
                 return (
                   <div
@@ -256,8 +298,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
                       <p className="mt-1 text-xs text-slate-600 tabular-nums">
                         {breakdown}
                       </p>
-                      <div className="mt-2 text-xs text-slate-500 font-mono">
-                        Kode: {exam.shareCode}
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span className="font-mono">Kode: {exam.shareCode}</span>
+                        {isCachedLocally && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-emerald-700 font-medium">Tersimpan offline</span>
+                          </>
+                        )}
                       </div>
                     </div>
 
