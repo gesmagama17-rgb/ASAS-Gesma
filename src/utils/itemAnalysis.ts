@@ -14,7 +14,7 @@ import {
   getQuestionWeight,
   isObjectiveAnswerCorrect,
   isObjectiveType,
-} from './examScoring';
+} from './examScoring.js';
 
 function formatStudentAnswer(val: StudentAnswerValue | undefined): string {
   if (val === undefined || val === null) return '-';

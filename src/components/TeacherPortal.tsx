@@ -8,6 +8,8 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   Globe,
   KeyRound,
@@ -64,12 +66,8 @@ interface TeacherPortalProps {
 
 type TeacherTab = 'exams' | 'questions' | 'submissions' | 'analysis' | 'settings';
 
-const TOKEN_STORAGE_KEY = 'tka_guru_token';
-
 export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) => {
-  const [authToken, setAuthToken] = useState<string>(
-    () => window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
-  );
+  const [authToken, setAuthToken] = useState<string>('');
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [teacherName, setTeacherName] = useState('Guru Kelas V');
@@ -77,6 +75,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
 
   // Login form state
   const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
@@ -140,6 +139,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
   const [settingsName, setSettingsName] = useState('');
   const [settingsSchool, setSettingsSchool] = useState('');
   const [settingsPublicUrl, setSettingsPublicUrl] = useState('');
+  const [storageMode, setStorageMode] = useState<'kv' | 'ephemeral_tmp' | 'local_file' | ''>('');
+  const [envPasswordConfigured, setEnvPasswordConfigured] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [settingsStatus, setSettingsStatus] = useState('');
@@ -204,6 +205,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
           setSettingsName(data.teacherName || 'Guru Kelas V');
           setSettingsSchool(data.schoolName || 'UPT SDN 2 Makale Selatan');
           setSettingsPublicUrl(data.publicBaseUrl || '');
+          setStorageMode(data.storageMode || '');
+          setEnvPasswordConfigured(Boolean(data.envPasswordConfigured));
           await loadWorkspaceData();
         } else {
           setAuthenticated(false);
@@ -222,21 +225,46 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedPassword = passwordInput.trim();
+    if (!cleanedPassword) {
+      setLoginError('Kata sandi guru wajib diisi.');
+      return;
+    }
     setLoginError('');
     setLoggingIn(true);
     try {
       const res = await fetch('/api/teacher/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordInput }),
+        body: JSON.stringify({ password: cleanedPassword }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: {
+        error?: string;
+        token?: string;
+        teacherName?: string;
+        schoolName?: string;
+        publicBaseUrl?: string;
+        storageMode?: 'kv' | 'ephemeral_tmp' | 'local_file';
+        envPasswordConfigured?: boolean;
+      } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = {};
+        }
+      }
       if (!res.ok) {
-        setLoginError(data.error || 'Gagal masuk ke Portal Guru.');
+        setLoginError(
+          data.error ||
+            (res.status >= 500
+              ? `Server mengembalikan error HTTP ${res.status}. Periksa log fungsi API di Vercel.`
+              : `Gagal masuk ke Portal Guru (HTTP ${res.status}).`)
+        );
         return;
       }
       if (data.token) {
-        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, data.token);
         setAuthToken(data.token);
       }
       setAuthenticated(true);
@@ -247,10 +275,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
       setSettingsName(data.teacherName || 'Guru Kelas V');
       setSettingsSchool(data.schoolName || 'UPT SDN 2 Makale Selatan');
       setSettingsPublicUrl(data.publicBaseUrl || '');
+      setStorageMode(data.storageMode || '');
+      setEnvPasswordConfigured(Boolean(data.envPasswordConfigured));
       setPasswordInput('');
+      setShowPassword(false);
       await loadWorkspaceData(data.token);
     } catch {
-      setLoginError('Terjadi kesalahan koneksi.');
+      setLoginError('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.');
     } finally {
       setLoggingIn(false);
     }
@@ -258,7 +289,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
 
   const handleLogout = async () => {
     await fetch('/api/teacher/logout', { method: 'POST', headers: authHeaders });
-    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setAuthToken('');
     setAuthenticated(false);
   };
@@ -691,17 +721,31 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                 <label htmlFor="teacher-password" className="block text-sm font-semibold text-slate-800 mb-1.5">
                   Kata Sandi Guru
                 </label>
-                <input
-                  id="teacher-password"
-                  type="password"
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Masukkan kata sandi guru"
-                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-sky-600"
-                />
-                <p className="mt-1.5 text-xs text-slate-500">
-                  Kata sandi awal standar: <code className="font-mono text-slate-700">makale2026</code> (dapat diubah di menu Pengaturan).
+                <div className="relative">
+                  <input
+                    id="teacher-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="current-password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Masukkan kata sandi guru"
+                    className="w-full pl-3.5 pr-11 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-500 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+                  Kata sandi awal standar: <code className="font-mono text-slate-700">makale2026</code> (atau sesuai nilai <code className="font-mono text-slate-700">TEACHER_PASSWORD</code> jika Anda mengaturnya di Environment Variables Vercel).
                 </p>
               </div>
               <button
@@ -1846,6 +1890,18 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                 </div>
               </div>
 
+              {storageMode === 'ephemeral_tmp' && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-5 text-xs text-amber-950 space-y-1.5">
+                  <div className="font-bold text-sm">Mode Penyimpanan Sementara (Vercel Serverless)</div>
+                  <p className="leading-relaxed">
+                    Aplikasi berjalan di Vercel tanpa database eksternal. Bank soal standar tetap aman, namun soal tambahan &amp; nilai siswa yang masuk disimpan di memori sementara (<code className="font-mono">/tmp</code>) dan dapat terhapus saat server restart.
+                  </p>
+                  <p className="leading-relaxed">
+                    Agar soal tambahan dan nilai siswa tersimpan permanen di Vercel, tambahkan <strong>Upstash Redis / Vercel KV</strong> pada tab <em>Storage</em> di dashboard Vercel (<code className="font-mono">KV_REST_API_URL</code> &amp; <code className="font-mono">KV_REST_API_TOKEN</code>).
+                  </p>
+                </div>
+              )}
+
               <div className="bg-white border border-slate-200 rounded-xl p-6">
                 <h2 className="text-base font-bold text-slate-900">Pengaturan Identitas & Keamanan Portal</h2>
                 <p className="mt-1 text-xs text-slate-500">
@@ -1893,41 +1949,51 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                       inputMode="url"
                       value={settingsPublicUrl}
                       onChange={(e) => setSettingsPublicUrl(e.target.value)}
-                      placeholder="Contoh: https://tka-sd-xxxx.asia-southeast1.run.app"
+                      placeholder="Contoh: https://tka-asas-sd.vercel.app"
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono"
                     />
                     <p className="mt-1 text-xs text-slate-500">
-                      Isi dengan URL hasil Deploy agar semua link ujian yang disalin bisa langsung dibuka murid tanpa login Google AI Studio.
+                      Isi dengan URL Vercel / hasil Deploy agar semua link ujian yang disalin bisa langsung dibuka murid tanpa login.
                     </p>
                   </div>
                   <div className="pt-3 border-t border-slate-200 space-y-3">
                     <div className="text-xs font-bold text-slate-800">
                       Ganti Kata Sandi Portal Guru (Opsional)
                     </div>
-                    <div>
-                      <label htmlFor="set-old-pass" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Kata Sandi Lama
-                      </label>
-                      <input
-                        id="set-old-pass"
-                        type="password"
-                        value={currentPassword}
-                        onChange={(e) => setCurrentPassword(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="set-new-pass" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Kata Sandi Baru
-                      </label>
-                      <input
-                        id="set-new-pass"
-                        type="password"
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                      />
-                    </div>
+                    {envPasswordConfigured ? (
+                      <p className="text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg p-3 leading-relaxed">
+                        Kata sandi guru saat ini dikontrol oleh Environment Variable{' '}
+                        <code className="font-mono">TEACHER_PASSWORD</code> di server/Vercel. Untuk menggantinya, ubah nilai{' '}
+                        <code className="font-mono">TEACHER_PASSWORD</code> di dashboard Vercel lalu redeploy.
+                      </p>
+                    ) : (
+                      <>
+                        <div>
+                          <label htmlFor="set-old-pass" className="block text-xs font-semibold text-slate-700 mb-1">
+                            Kata Sandi Lama
+                          </label>
+                          <input
+                            id="set-old-pass"
+                            type="password"
+                            value={currentPassword}
+                            onChange={(e) => setCurrentPassword(e.target.value)}
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="set-new-pass" className="block text-xs font-semibold text-slate-700 mb-1">
+                            Kata Sandi Baru
+                          </label>
+                          <input
+                            id="set-new-pass"
+                            type="password"
+                            value={newPassword}
+                            onChange={(e) => setNewPassword(e.target.value)}
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                          />
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   <button
