@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Loader2, X } from 'lucide-react';
 import type { QuestionReviewItem, StudentSubmission } from '../types/exam';
 import { QUESTION_TYPE_LABELS } from '../utils/examScoring';
 
@@ -7,7 +7,7 @@ interface TeacherGradingModalProps {
   submissionId: string;
   authToken: string;
   onClose: () => void;
-  onUpdated: (submission: StudentSubmission) => void;
+  onUpdated: (submission: StudentSubmission, silent?: boolean) => void;
 }
 
 export const TeacherGradingModal: React.FC<TeacherGradingModalProps> = ({
@@ -22,7 +22,9 @@ export const TeacherGradingModal: React.FC<TeacherGradingModalProps> = ({
   const [essayScores, setEssayScores] = useState<Record<string, number>>({});
   const [teacherNote, setTeacherNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [error, setError] = useState('');
+  const lastSavedSigRef = useRef<string>('');
 
   useEffect(() => {
     let active = true;
@@ -38,10 +40,14 @@ export const TeacherGradingModal: React.FC<TeacherGradingModalProps> = ({
           setError(data.error || 'Gagal memuat detail jawaban.');
           return;
         }
+        const loadedScores = data.submission.essayScores || {};
+        const loadedNote = data.submission.teacherNote || '';
         setSubmission(data.submission);
         setReviews(data.reviews || []);
-        setEssayScores(data.submission.essayScores || {});
-        setTeacherNote(data.submission.teacherNote || '');
+        setEssayScores(loadedScores);
+        setTeacherNote(loadedNote);
+        lastSavedSigRef.current = JSON.stringify({ essayScores: loadedScores, teacherNote: loadedNote });
+        setAutoSaveState('saved');
       } catch {
         if (active) setError('Terjadi kesalahan jaringan.');
       } finally {
@@ -53,6 +59,40 @@ export const TeacherGradingModal: React.FC<TeacherGradingModalProps> = ({
       active = false;
     };
   }, [submissionId, authToken]);
+
+  useEffect(() => {
+    if (loading || !submission) return;
+    const nextSig = JSON.stringify({ essayScores, teacherNote });
+    if (nextSig === lastSavedSigRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      setAutoSaveState('saving');
+      try {
+        const res = await fetch(`/api/teacher/submissions/${submission.id}/grade`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify({ essayScores, teacherNote }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setAutoSaveState('error');
+          return;
+        }
+        lastSavedSigRef.current = nextSig;
+        setSubmission(data.submission);
+        setReviews(data.reviews || []);
+        onUpdated(data.submission, true);
+        setAutoSaveState('saved');
+      } catch {
+        setAutoSaveState('error');
+      }
+    }, 550);
+
+    return () => window.clearTimeout(timer);
+  }, [essayScores, teacherNote, loading, submission, authToken, onUpdated]);
 
   const handleSaveGrade = async () => {
     if (!submission) return;
@@ -72,9 +112,10 @@ export const TeacherGradingModal: React.FC<TeacherGradingModalProps> = ({
         setError(data.error || 'Gagal menyimpan penilaian.');
         return;
       }
+      lastSavedSigRef.current = JSON.stringify({ essayScores, teacherNote });
       setSubmission(data.submission);
       setReviews(data.reviews || []);
-      onUpdated(data.submission);
+      onUpdated(data.submission, false);
       onClose();
     } catch {
       setError('Gagal menghubungi server.');
@@ -100,6 +141,23 @@ export const TeacherGradingModal: React.FC<TeacherGradingModalProps> = ({
               <p className="text-xs text-slate-500 mt-0.5">
                 {submission.studentName} · {submission.studentClass} · {submission.examTitle}
               </p>
+            )}
+            {!loading && submission && (
+              <div className="mt-1 text-xs flex items-center gap-1">
+                {autoSaveState === 'saving' ? (
+                  <span className="inline-flex items-center gap-1 text-sky-700 font-medium">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Menyimpan nilai otomatis...</span>
+                  </span>
+                ) : autoSaveState === 'error' ? (
+                  <span className="text-red-600 font-medium">Gagal menyinkronkan nilai otomatis</span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>Nilai &amp; catatan otomatis tersimpan</span>
+                  </span>
+                )}
+              </div>
             )}
           </div>
           <button

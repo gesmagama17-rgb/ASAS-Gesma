@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -105,6 +105,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
     Record<string, { maxScore: number; weight: number }>
   >({});
   const [savingInlineId, setSavingInlineId] = useState<string | null>(null);
+  const [savedInlineId, setSavedInlineId] = useState<string | null>(null);
+  const inlineTimersRef = useRef<Record<string, number>>({});
+  const inlineWeightsRef = useRef<Record<string, { maxScore: number; weight: number }>>({});
+  const lastSettingsSigRef = useRef<string>('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState('');
   const [qrModalTarget, setQrModalTarget] = useState<{
@@ -153,13 +157,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
     return h;
   }, [authToken]);
 
-  const loadWorkspaceData = useCallback(async (tokenOverride?: string) => {
+  const loadWorkspaceData = useCallback(async (tokenOverride?: string, silent = false) => {
     const tok = tokenOverride ?? authToken;
     const headers: Record<string, string> = {};
     if (tok) {
       headers.Authorization = `Bearer ${tok}`;
     }
-    setLoadingData(true);
+    if (!silent) setLoadingData(true);
     try {
       const [qRes, eRes, sRes, bRes] = await Promise.all([
         fetch('/api/teacher/questions', { headers }),
@@ -185,7 +189,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
         setBitlyLinks(bData.shortLinks || {});
       }
     } finally {
-      setLoadingData(false);
+      if (!silent) setLoadingData(false);
     }
   }, [authToken]);
 
@@ -293,80 +297,209 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
     setAuthenticated(false);
   };
 
-  const handleSaveQuestion = async (payload: Partial<Question>, editId?: string) => {
+  useEffect(() => {
+    return () => {
+      for (const timerId of Object.values(inlineTimersRef.current)) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    if (!lastSettingsSigRef.current) {
+      lastSettingsSigRef.current = JSON.stringify({
+        teacherName: teacherName.trim(),
+        schoolName: schoolName.trim(),
+      });
+    }
+  }, [authenticated, teacherName, schoolName]);
+
+  useEffect(() => {
+    if (!authenticated || activeTab !== 'settings') return;
+    const nextName = settingsName.trim();
+    const nextSchool = settingsSchool.trim();
+    if (!nextName || !nextSchool) return;
+    const sig = JSON.stringify({ teacherName: nextName, schoolName: nextSchool });
+    if (!lastSettingsSigRef.current || sig === lastSettingsSigRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      const res = await fetch('/api/teacher/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          teacherName: nextName,
+          schoolName: nextSchool,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        lastSettingsSigRef.current = sig;
+        setTeacherName(data.teacherName);
+        setSchoolName(data.schoolName);
+        setSettingsStatus('Perubahan identitas portal tersimpan otomatis.');
+      }
+    }, 700);
+
+    return () => window.clearTimeout(timer);
+  }, [authenticated, activeTab, settingsName, settingsSchool, authHeaders]);
+
+  const handleSaveQuestion = async (
+    payload: Partial<Question>,
+    editId?: string
+  ): Promise<Question> => {
     const url = editId ? `/api/teacher/questions/${editId}` : '/api/teacher/questions';
     const method = editId ? 'PUT' : 'POST';
     const res = await fetch(url, {
       method,
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(payload),
+      keepalive: true,
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Gagal menyimpan soal.');
-    await loadWorkspaceData();
-    setFeedbackMsg(editId ? 'Soal berhasil diperbarui.' : 'Soal baru ditambahkan ke Bank Soal.');
+    const savedQuestion = data.question as Question;
+    setQuestions((prev) => {
+      if (editId) {
+        return prev.map((q) => (q.id === editId ? savedQuestion : q));
+      }
+      return [savedQuestion, ...prev];
+    });
+    void loadWorkspaceData(undefined, true);
+    return savedQuestion;
   };
 
   const handleDeleteQuestion = async (id: string) => {
+    if (inlineTimersRef.current[id]) {
+      window.clearTimeout(inlineTimersRef.current[id]);
+      delete inlineTimersRef.current[id];
+    }
     const res = await fetch(`/api/teacher/questions/${id}`, {
       method: 'DELETE',
       headers: authHeaders,
     });
     if (res.ok) {
-      await loadWorkspaceData();
+      setQuestions((prev) => prev.filter((q) => q.id !== id));
+      await loadWorkspaceData(undefined, true);
       setFeedbackMsg('Soal berhasil dihapus.');
     }
   };
 
-  const handleSaveInlineWeight = async (q: Question) => {
-    const draft = inlineWeights[q.id];
-    if (!draft) return;
-    const nextMaxScore = Number(draft.maxScore);
-    const nextWeight = Number(draft.weight);
-    if (!Number.isFinite(nextMaxScore) || nextMaxScore <= 0 || !Number.isFinite(nextWeight) || nextWeight <= 0) {
-      setFeedbackMsg('Skor dan bobot soal harus lebih besar dari 0.');
-      return;
-    }
-    setSavingInlineId(q.id);
-    try {
-      const res = await fetch(`/api/teacher/questions/${q.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          maxScore: nextMaxScore,
-          weight: nextWeight,
-        }),
-      });
-      if (res.ok) {
-        setInlineWeights((prev) => {
-          const copy = { ...prev };
-          delete copy[q.id];
-          return copy;
-        });
-        await loadWorkspaceData();
-        setFeedbackMsg('Skor & bobot soal berhasil diperbarui (nilai siswa terkait ikut diperbarui).');
+  const handleSaveInlineWeight = useCallback(
+    async (q: Question, draftOverride?: { maxScore: number; weight: number }) => {
+      const draft = draftOverride || inlineWeightsRef.current[q.id] || inlineWeights[q.id];
+      if (!draft) return;
+      const nextMaxScore = Number(draft.maxScore);
+      const nextWeight = Number(draft.weight);
+      if (
+        !Number.isFinite(nextMaxScore) ||
+        nextMaxScore <= 0 ||
+        !Number.isFinite(nextWeight) ||
+        nextWeight <= 0
+      ) {
+        return;
       }
-    } finally {
-      setSavingInlineId(null);
+      setSavingInlineId(q.id);
+      try {
+        const res = await fetch(`/api/teacher/questions/${q.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            maxScore: nextMaxScore,
+            weight: nextWeight,
+          }),
+          keepalive: true,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.question) {
+            setQuestions((prev) =>
+              prev.map((item) => (item.id === q.id ? (data.question as Question) : item))
+            );
+          }
+          const latest = inlineWeightsRef.current[q.id];
+          if (
+            latest &&
+            Number(latest.maxScore) === nextMaxScore &&
+            Number(latest.weight) === nextWeight
+          ) {
+            delete inlineWeightsRef.current[q.id];
+            setInlineWeights((prev) => {
+              const copy = { ...prev };
+              delete copy[q.id];
+              return copy;
+            });
+          }
+          setSavedInlineId(q.id);
+          window.setTimeout(() => {
+            setSavedInlineId((cur) => (cur === q.id ? null : cur));
+          }, 2000);
+          void loadWorkspaceData(undefined, true);
+        }
+      } finally {
+        setSavingInlineId(null);
+      }
+    },
+    [authHeaders, inlineWeights, loadWorkspaceData]
+  );
+
+  const handleInlineWeightChange = (
+    q: Question,
+    patch: Partial<{ maxScore: number; weight: number }>
+  ) => {
+    const qMax = getQuestionMaxScore(q);
+    const qWeight = getQuestionWeight(q);
+    const current = inlineWeightsRef.current[q.id] ||
+      inlineWeights[q.id] || { maxScore: qMax, weight: qWeight };
+    const nextDraft = {
+      maxScore: patch.maxScore ?? current.maxScore,
+      weight: patch.weight ?? current.weight,
+    };
+    inlineWeightsRef.current[q.id] = nextDraft;
+    setInlineWeights((prev) => ({
+      ...prev,
+      [q.id]: nextDraft,
+    }));
+    if (inlineTimersRef.current[q.id]) {
+      window.clearTimeout(inlineTimersRef.current[q.id]);
+    }
+    if (
+      Number.isFinite(nextDraft.maxScore) &&
+      nextDraft.maxScore > 0 &&
+      Number.isFinite(nextDraft.weight) &&
+      nextDraft.weight > 0
+    ) {
+      inlineTimersRef.current[q.id] = window.setTimeout(() => {
+        delete inlineTimersRef.current[q.id];
+        const latest = inlineWeightsRef.current[q.id] || nextDraft;
+        void handleSaveInlineWeight(q, latest);
+      }, 550);
     }
   };
 
-  const handleSaveExam = async (payload: Partial<ExamPackage>, editId?: string) => {
+  const handleSaveExam = async (
+    payload: Partial<ExamPackage>,
+    editId?: string,
+    silent = false
+  ) => {
     const url = editId ? `/api/teacher/exams/${editId}` : '/api/teacher/exams';
     const method = editId ? 'PUT' : 'POST';
     const res = await fetch(url, {
       method,
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(payload),
+      keepalive: true,
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Gagal menyimpan paket ujian.');
-    await loadWorkspaceData();
-    setFeedbackMsg(
-      editId
-        ? 'Paket ujian berhasil diperbarui.'
-        : 'Paket ujian baru dibuat dan siap dibagikan ke murid.'
-    );
+    await loadWorkspaceData(undefined, silent);
+    if (!silent) {
+      setFeedbackMsg(
+        editId
+          ? 'Paket ujian berhasil diperbarui.'
+          : 'Paket ujian baru dibuat dan siap dibagikan ke murid.'
+      );
+    }
   };
 
   const handleToggleExamActive = async (exam: ExamPackage) => {
@@ -1649,14 +1782,23 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                                 aria-label={`Skor soal nomor ${idx + 1}`}
                                 value={inlineDraft ? inlineDraft.maxScore : qMax}
                                 onChange={(e) =>
-                                  setInlineWeights((prev) => ({
-                                    ...prev,
-                                    [q.id]: {
-                                      maxScore: Number(e.target.value),
-                                      weight: prev[q.id]?.weight ?? qWeight,
-                                    },
-                                  }))
+                                  handleInlineWeightChange(q, {
+                                    maxScore: Number(e.target.value),
+                                  })
                                 }
+                                onBlur={() => {
+                                  const latest = inlineWeightsRef.current[q.id];
+                                  if (
+                                    latest &&
+                                    (latest.maxScore !== qMax || latest.weight !== qWeight)
+                                  ) {
+                                    if (inlineTimersRef.current[q.id]) {
+                                      window.clearTimeout(inlineTimersRef.current[q.id]);
+                                      delete inlineTimersRef.current[q.id];
+                                    }
+                                    void handleSaveInlineWeight(q, latest);
+                                  }
+                                }}
                                 className="w-13 px-1.5 py-1 bg-white border border-slate-300 rounded-md text-right font-mono tabular-nums text-slate-900"
                               />
                             </label>
@@ -1669,27 +1811,39 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
                                 aria-label={`Bobot soal nomor ${idx + 1}`}
                                 value={inlineDraft ? inlineDraft.weight : qWeight}
                                 onChange={(e) =>
-                                  setInlineWeights((prev) => ({
-                                    ...prev,
-                                    [q.id]: {
-                                      maxScore: prev[q.id]?.maxScore ?? qMax,
-                                      weight: Number(e.target.value),
-                                    },
-                                  }))
+                                  handleInlineWeightChange(q, {
+                                    weight: Number(e.target.value),
+                                  })
                                 }
+                                onBlur={() => {
+                                  const latest = inlineWeightsRef.current[q.id];
+                                  if (
+                                    latest &&
+                                    (latest.maxScore !== qMax || latest.weight !== qWeight)
+                                  ) {
+                                    if (inlineTimersRef.current[q.id]) {
+                                      window.clearTimeout(inlineTimersRef.current[q.id]);
+                                      delete inlineTimersRef.current[q.id];
+                                    }
+                                    void handleSaveInlineWeight(q, latest);
+                                  }
+                                }}
                                 className="w-13 px-1.5 py-1 bg-white border border-slate-300 rounded-md text-right font-mono tabular-nums text-slate-900"
                               />
                             </label>
-                            {isDirty && (
-                              <button
-                                type="button"
-                                disabled={savingInlineId === q.id}
-                                onClick={() => void handleSaveInlineWeight(q)}
-                                className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white rounded-md font-semibold cursor-pointer"
-                              >
-                                {savingInlineId === q.id ? '...' : 'Simpan'}
-                              </button>
-                            )}
+                            {savingInlineId === q.id ? (
+                              <span className="text-[11px] font-medium text-sky-700 whitespace-nowrap">
+                                Menyimpan...
+                              </span>
+                            ) : savedInlineId === q.id ? (
+                              <span className="text-[11px] font-medium text-emerald-700 whitespace-nowrap">
+                                Tersimpan
+                              </span>
+                            ) : isDirty ? (
+                              <span className="text-[11px] text-slate-400 whitespace-nowrap">
+                                Auto-save...
+                              </span>
+                            ) : null}
                           </div>
 
                           <button
@@ -2018,6 +2172,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
             setEditingQuestion(null);
           }}
           onSave={handleSaveQuestion}
+          onDelete={handleDeleteQuestion}
         />
       )}
 
@@ -2029,7 +2184,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
             setExamModalOpen(false);
             setEditingExam(null);
           }}
-          onSave={handleSaveExam}
+          onSave={(payload, editId) => handleSaveExam(payload, editId, false)}
+          onAutoSave={(payload, editId) => handleSaveExam(payload, editId, true)}
         />
       )}
 
@@ -2038,9 +2194,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
           submissionId={gradingSubmissionId}
           authToken={authToken}
           onClose={() => setGradingSubmissionId(null)}
-          onUpdated={() => {
-            void loadWorkspaceData();
-            setFeedbackMsg('Nilai uraian berhasil disimpan.');
+          onUpdated={(_, silent) => {
+            void loadWorkspaceData(undefined, true);
+            if (!silent) {
+              setFeedbackMsg('Nilai uraian berhasil disimpan.');
+            }
           }}
         />
       )}
@@ -2049,13 +2207,15 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({ onBackToHome }) =>
         <TeacherWordImportModal
           authToken={authToken}
           onClose={() => setWordImportOpen(false)}
-          onImported={({ insertedCount, examCreated }) => {
-            void loadWorkspaceData();
-            setFeedbackMsg(
-              examCreated
-                ? `${insertedCount} soal dari file Word berhasil masuk ke Bank Soal dan Paket Ujian baru telah dibuat.`
-                : `${insertedCount} soal dari file Word berhasil ditambahkan ke Bank Soal.`
-            );
+          onImported={({ insertedCount, examCreated, silent }) => {
+            void loadWorkspaceData(undefined, true);
+            if (!silent) {
+              setFeedbackMsg(
+                examCreated
+                  ? `${insertedCount} soal dari naskah Word otomatis tersimpan ke Bank Soal dan Paket Ujian baru telah dibuat.`
+                  : `${insertedCount} soal dari naskah Word tersimpan otomatis di Bank Soal.`
+              );
+            }
           }}
         />
       )}

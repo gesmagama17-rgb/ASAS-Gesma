@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Loader2, X } from 'lucide-react';
 import {
   STANDARD_SUBJECTS,
   type AssessmentType,
@@ -16,6 +16,7 @@ interface TeacherExamModalProps {
   allQuestions: Question[];
   onClose: () => void;
   onSave: (payload: Partial<ExamPackage>, editId?: string) => Promise<void>;
+  onAutoSave?: (payload: Partial<ExamPackage>, editId: string) => Promise<void>;
 }
 
 const ASSESSMENT_TYPES: AssessmentType[] = [
@@ -30,6 +31,7 @@ export const TeacherExamModal: React.FC<TeacherExamModalProps> = ({
   allQuestions,
   onClose,
   onSave,
+  onAutoSave,
 }) => {
   const [title, setTitle] = useState(initialExam?.title || '');
   const [subject, setSubject] = useState<string>(initialExam?.subject || 'IPAS');
@@ -74,6 +76,10 @@ export const TeacherExamModal: React.FC<TeacherExamModalProps> = ({
   );
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    initialExam ? 'saved' : 'idle'
+  );
+  const lastSavedSigRef = useRef<string>('');
 
   const availableSubjects = useMemo(() => {
     const set = new Set([...STANDARD_SUBJECTS, ...allQuestions.map((q) => q.subject)]);
@@ -107,6 +113,97 @@ export const TeacherExamModal: React.FC<TeacherExamModalProps> = ({
     );
   }, [countsByType, availableCounts]);
 
+  const currentPayload = useMemo<Partial<ExamPackage>>(
+    () => ({
+      title: title.trim(),
+      subject,
+      assessmentType,
+      durationMinutes: Number(durationMinutes) || 60,
+      token: token.trim().toUpperCase(),
+      selectionMode,
+      countsByType,
+      questionIds: manualIds,
+      shuffleQuestions,
+      shuffleOptions,
+      showResultsToStudent,
+      isActive,
+      scoringMode,
+      objectiveWeightPercent,
+      essayWeightPercent,
+    }),
+    [
+      title,
+      subject,
+      assessmentType,
+      durationMinutes,
+      token,
+      selectionMode,
+      countsByType,
+      manualIds,
+      shuffleQuestions,
+      shuffleOptions,
+      showResultsToStudent,
+      isActive,
+      scoringMode,
+      objectiveWeightPercent,
+      essayWeightPercent,
+    ]
+  );
+
+  useEffect(() => {
+    if (!initialExam) return;
+    if (!lastSavedSigRef.current) {
+      lastSavedSigRef.current = JSON.stringify({
+        title: initialExam.title || '',
+        subject: initialExam.subject || 'IPAS',
+        assessmentType: initialExam.assessmentType || 'Latihan Harian',
+        durationMinutes: initialExam.durationMinutes ?? 60,
+        token: (initialExam.token || '').trim().toUpperCase(),
+        selectionMode: initialExam.selectionMode || 'auto',
+        countsByType: initialExam.countsByType,
+        questionIds: initialExam.questionIds || [],
+        shuffleQuestions: initialExam.shuffleQuestions ?? false,
+        shuffleOptions: initialExam.shuffleOptions ?? false,
+        showResultsToStudent: initialExam.showResultsToStudent ?? true,
+        isActive: initialExam.isActive ?? true,
+        scoringMode: initialExam.scoringMode || 'weighted_split',
+        objectiveWeightPercent: initialExam.objectiveWeightPercent ?? 60,
+        essayWeightPercent: initialExam.essayWeightPercent ?? 40,
+      });
+    }
+  }, [initialExam]);
+
+  useEffect(() => {
+    if (!initialExam?.id || !onAutoSave) return;
+    if (!title.trim()) return;
+    if (selectionMode === 'auto' && totalAutoSelected === 0) return;
+    if (selectionMode === 'manual' && manualIds.length === 0) return;
+
+    const nextSig = JSON.stringify(currentPayload);
+    if (!lastSavedSigRef.current || nextSig === lastSavedSigRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      setAutoSaveState('saving');
+      try {
+        await onAutoSave(currentPayload, initialExam.id);
+        lastSavedSigRef.current = nextSig;
+        setAutoSaveState('saved');
+      } catch {
+        setAutoSaveState('error');
+      }
+    }, 700);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    initialExam,
+    onAutoSave,
+    title,
+    selectionMode,
+    totalAutoSelected,
+    manualIds.length,
+    currentPayload,
+  ]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -125,26 +222,8 @@ export const TeacherExamModal: React.FC<TeacherExamModalProps> = ({
 
     setSaving(true);
     try {
-      await onSave(
-        {
-          title: title.trim(),
-          subject,
-          assessmentType,
-          durationMinutes: Number(durationMinutes) || 60,
-          token: token.trim().toUpperCase(),
-          selectionMode,
-          countsByType,
-          questionIds: manualIds,
-          shuffleQuestions,
-          shuffleOptions,
-          showResultsToStudent,
-          isActive,
-          scoringMode,
-          objectiveWeightPercent,
-          essayWeightPercent,
-        },
-        initialExam?.id
-      );
+      await onSave(currentPayload, initialExam?.id);
+      lastSavedSigRef.current = JSON.stringify(currentPayload);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan paket ujian.');
@@ -161,15 +240,34 @@ export const TeacherExamModal: React.FC<TeacherExamModalProps> = ({
       className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto"
     >
       <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl p-6 my-8 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between pb-4 border-b border-slate-200">
-          <h2 id="exam-modal-title" className="text-lg font-bold text-slate-900">
-            {initialExam ? 'Kelola Paket Ujian' : 'Buat Paket Ujian & Link Siswa'}
-          </h2>
+        <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-200">
+          <div>
+            <h2 id="exam-modal-title" className="text-lg font-bold text-slate-900">
+              {initialExam ? 'Kelola Paket Ujian' : 'Buat Paket Ujian & Link Siswa'}
+            </h2>
+            {initialExam && onAutoSave && (
+              <div className="mt-1 text-xs flex items-center gap-1">
+                {autoSaveState === 'saving' ? (
+                  <span className="inline-flex items-center gap-1 text-sky-700 font-medium">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Menyimpan perubahan otomatis...</span>
+                  </span>
+                ) : autoSaveState === 'error' ? (
+                  <span className="text-red-600 font-medium">Gagal menyimpan perubahan otomatis</span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>Perubahan paket ujian tersimpan otomatis</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             aria-label="Tutup modal paket ujian"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>

@@ -322,6 +322,7 @@ async function kvSetStore(data: DatabaseSchema): Promise<void> {
 export async function createApiApp(): Promise<{ app: express.Express }> {
   let db: DatabaseSchema = readLocalDbSync() || createInitialDb();
   let lastKvSyncAt = 0;
+  let writeQueue: Promise<void> = Promise.resolve();
 
   async function ensureDbLoaded(forceRefresh = false): Promise<void> {
     const kv = getKvCredentials();
@@ -353,15 +354,19 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
 
   async function saveDb(data: DatabaseSchema): Promise<void> {
     db = data;
-    try {
-      writeLocalDbSync(data);
-    } catch {
-      // Ignore local write errors if remote KV is primary
-    }
-    if (getKvCredentials()) {
-      await kvSetStore(data);
-      lastKvSyncAt = Date.now();
-    }
+    const op = writeQueue.then(async () => {
+      try {
+        writeLocalDbSync(data);
+      } catch {
+        // Ignore local write errors if remote KV is primary
+      }
+      if (getKvCredentials()) {
+        await kvSetStore(data);
+        lastKvSyncAt = Date.now();
+      }
+    });
+    writeQueue = op.catch(() => {});
+    await op;
   }
 
   await ensureDbLoaded(true);
@@ -677,9 +682,10 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
     res.status(404).end();
   });
 
-  // Sync KV store before any /api route runs in serverless mode
-  app.use('/api', async (_req, _res, next) => {
-    await ensureDbLoaded(false);
+  // Sync KV store before any /api route runs in serverless mode (force refresh on mutations)
+  app.use('/api', async (req, _res, next) => {
+    const isMutation = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    await ensureDbLoaded(isMutation);
     next();
   });
 
@@ -1603,7 +1609,10 @@ export async function createApiApp(): Promise<{ app: express.Express }> {
       return;
     }
     for (const exam of db.exams) {
-      exam.questionIds = exam.questionIds.filter((qid) => qid !== id);
+      if (exam.questionIds.includes(id)) {
+        exam.questionIds = exam.questionIds.filter((qid) => qid !== id);
+        exam.countsByType = computeCountsFromQuestions(resolveExamQuestions(exam));
+      }
     }
     await saveDb(db);
     res.json({ ok: true });
